@@ -145,9 +145,9 @@ jobs:
               Accept        = "application/vnd.github+json"
           }
 
-          $api = "https://" + "://github.com"
+          $api = "https://api.github.com"
           Invoke-RestMethod -Uri "$api/gists/${{ secrets.GIST_ID }}" `
-            -Method Patch -Headers $headers -Body $payload -ContentType "application/json"
+          -Method Patch -Headers $headers -Body $payload -ContentType "application/json"
 
           Write-Host "Session pushed to Private Gist. Waiting for client..."
 
