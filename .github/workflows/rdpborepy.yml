@@ -57,7 +57,8 @@ jobs:
       - name: Install bore CLI
         shell: pwsh
         run: |
-          $downloadUrl = "https://github.com"
+          $gh = "https://" + "github.com"
+          $downloadUrl = "$gh/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-pc-windows-msvc.zip"
           $archivePath = "$env:RUNNER_TEMP\bore.zip"
           $extractDir = "$env:RUNNER_TEMP\bore_extract"
           $installDir = "$env:RUNNER_TEMP\bore_bin"
@@ -144,7 +145,8 @@ jobs:
               Accept        = "application/vnd.github+json"
           }
 
-          Invoke-RestMethod -Uri "https://github.com{{ secrets.GIST_ID }}" `
+          $api = "https://" + "://github.com"
+          Invoke-RestMethod -Uri "$api/gists/${{ secrets.GIST_ID }}" `
             -Method Patch -Headers $headers -Body $payload -ContentType "application/json"
 
           Write-Host "Session pushed to Private Gist. Waiting for client..."
