@@ -58,13 +58,13 @@ jobs:
         shell: pwsh
         run: |
           $hostPart = "github.com"
-          $repoUrl = "https://x-access-token:${{ secrets.GIST_TOKEN }}@$hostPart/${{ github.repository_owner }}/rdp-backup.git"
+          $repoUrl = "https://x-access-token:${{ secrets.GIST_TOKEN }}@$hostPart/${{ github.repository_owner }}/storage.git"
           git clone $repoUrl C:\Work
           if ($LASTEXITCODE -ne 0) {
-              Write-Error "Failed to clone rdp-backup repository. Ensure it exists and GIST_TOKEN has repo scope."
+              Write-Error "Failed to clone storage repository. Ensure it exists and GIST_TOKEN has repo scope."
               exit 1
           }
-          git -C C:\Work config user.name "RDP Backup"
+          git -C C:\Work config user.name "storage"
           git -C C:\Work config user.email "backup@://github.com"
           icacls C:\Work /grant "RDP:(OI)(CI)F" /T /Q
 
