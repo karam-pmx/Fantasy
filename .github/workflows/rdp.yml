@@ -137,7 +137,8 @@ jobs:
               if (Test-Path $stderrLog) { $combined += "`n" + (Get-Content $stderrLog -Raw) }
 
               if ($combined -match "remote_port=(\d+)" -or $combined -match "bore\.pub:(\d+)") {
-                  $remotePort = $Matches
+                  $remotePort = $Matches.Item(1)
+
                   break
               }
               Start-Sleep -Seconds 1
