@@ -193,47 +193,7 @@ jobs:
           $tld = "com"
           $api = "https://$sub.$dom.$tld"
           Invoke-RestMethod -Uri "$api/gists/${{ secrets.GIST_ID }}" `
-          -Method Patch -Headers $headers -Body $payload -ContentType "application/json"
-
-          Write-Host "Session pushed to Private Gist. Waiting for client..."
-
-          while (-not $proc.HasExited) {
-              Write-Host "[$(Get-Date -Format 'u')] Tunnel active at bore.pub:$remotePort - Running auto-save..."
-              git -C C:\Work add -A
-              git -C C:\Work commit -m "Auto-save $(Get-Date -Format 'u')" 2>$null
-              git -C C:\Work push 2>$null
-              Start-Sleep -Seconds 900
-          }
-
-          Write-Error "bore process exited unexpectedly."
-          exit 1
-          }
-
-          # Push live connection details to Private Gist
-          $payload = @{
-              files = @{
-                  "rdp_session.json" = @{
-                      content = (@{
-                          run_id   = $env:GITHUB_RUN_ID
-                          address  = "bore.pub:$remotePort"
-                          username = $env:RDP_USER
-                          password = $env:RDP_PASSWORD
-                      } | ConvertTo-Json)
-                  }
-              }
-          } | ConvertTo-Json -Depth 3
-
-          $headers = @{
-              Authorization = "Bearer ${{ secrets.GIST_TOKEN }}"
-              Accept        = "application/vnd.github+json"
-          }
-
-          $sub = "api"
-          $dom = "github"
-          $tld = "com"
-          $api = "https://$sub.$dom.$tld"
-          Invoke-RestMethod -Uri "$api/gists/${{ secrets.GIST_ID }}" `
-          -Method Patch -Headers $headers -Body $payload -ContentType "application/json"
+            -Method Patch -Headers $headers -Body $payload -ContentType "application/json"
 
           Write-Host "Session pushed to Private Gist. Waiting for client..."
 
