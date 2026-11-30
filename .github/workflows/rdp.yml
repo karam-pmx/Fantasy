@@ -90,7 +90,29 @@ jobs:
           '@
           Set-Content -Path "C:\Users\Public\Desktop\Save Now.bat" -Value $saveScript -Encoding ASCII
 
-	- name: Start bore Tunnel and Verify RDP
+      - name: Install bore CLI
+        shell: pwsh
+        run: |
+          $gh = "https://" + "github.com"
+          $downloadUrl = "$gh/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-pc-windows-msvc.zip"
+          $archivePath = "$env:RUNNER_TEMP\bore.zip"
+          $extractDir = "$env:RUNNER_TEMP\bore_extract"
+          $installDir = "$env:RUNNER_TEMP\bore_bin"
+
+          New-Item -ItemType Directory -Path $extractDir, $installDir -Force | Out-Null
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $archivePath
+          Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
+
+          $boreExe = Get-ChildItem -Path $extractDir -Filter "bore.exe" -Recurse | Select-Object -First 1
+          if (-not $boreExe) {
+              Write-Error "bore.exe not found inside downloaded archive."
+              exit 1
+          }
+
+          Move-Item -Path $boreExe.FullName -Destination "$installDir\bore.exe" -Force
+          echo "$installDir" >> $env:GITHUB_PATH
+
+      - name: Start bore Tunnel and Verify RDP
         shell: pwsh
         run: |
           $borePath = Join-Path "$env:RUNNER_TEMP\bore_bin" "bore.exe"
