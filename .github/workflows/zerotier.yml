@@ -1,0 +1,211 @@
+name: RDP (ZeroTier)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Configure Core RDP Settings
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-ZeroTier" 2>$null | Out-Null
+          netsh advfirewall firewall add rule name="RDP-ZeroTier" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Secure Password
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) +
+                         [char[]](91..96) + [char[]](123..126))
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+          echo "RDP_USER=RDP" >> $env:GITHUB_ENV
+          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+
+      - name: Restore Saved Work & Create Desktop Shortcuts
+        shell: pwsh
+        run: |
+          $hostPart = "github.com"
+          $repoUrl = "https://x-access-token:${{ secrets.GIST_TOKEN }}@$hostPart/${{ github.repository_owner }}/storage.git"
+          git clone $repoUrl C:\Work
+          if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to clone storage repository. Ensure it exists and GIST_TOKEN has repo scope."
+              exit 1
+          }
+          git -C C:\Work config user.name "storage"
+          git -C C:\Work config user.email "backup@github.com"
+          icacls C:\Work /grant "RDP:(OI)(CI)F" /T /Q
+
+          $wsh = New-Object -ComObject WScript.Shell
+          $shortcut = $wsh.CreateShortcut("C:\Users\Public\Desktop\Saved Work.lnk")
+          $shortcut.TargetPath = "C:\Work"
+          $shortcut.IconLocation = "shell32.dll,4"
+          $shortcut.Description = "Synced GitHub Backup Folder"
+          $shortcut.Save()
+
+          $saveScript = @'
+          @echo off
+          title Saving Work to GitHub...
+          echo Syncing C:\Work to GitHub...
+          git -C C:\Work add -A
+          git -C C:\Work commit -m "Manual save %date% %time%"
+          git -C C:\Work push
+          echo.
+          echo Done! Your work is safely backed up.
+          timeout /t 3 >nul
+          '@
+          Set-Content -Path "C:\Users\Public\Desktop\Save Now.bat" -Value $saveScript -Encoding ASCII
+
+      - name: Install and Join ZeroTier
+        shell: pwsh
+        run: |
+          $netId = "${{ secrets.ZEROTIER_NETWORK_ID }}".Trim()
+          if (-not $netId) {
+              Write-Error "ZEROTIER_NETWORK_ID secret is empty."
+              exit 1
+          }
+
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+              winget install --id ZeroTier.ZeroTierOne --exact --silent --scope machine --accept-package-agreements --accept-source-agreements
+          } else {
+              $msiUrl = "https://download.zerotier.com/dist/ZeroTier%20One.msi"
+              $msiPath = "$env:RUNNER_TEMP\ZeroTierOne.msi"
+              Invoke-WebRequest -Uri $msiUrl -OutFile $msiPath
+              Start-Process msiexec.exe -ArgumentList @("/i", $msiPath, "/qn", "/norestart") -Wait
+          }
+
+          $ztCli = "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat"
+          if (-not (Test-Path $ztCli)) {
+              $ztCli = "zerotier-cli"
+          }
+          echo "ZT_CLI=$ztCli" >> $env:GITHUB_ENV
+
+          for ($s = 0; $s -lt 20; $s++) {
+              $svc = Get-Service -Name "ZeroTierOneService" -ErrorAction SilentlyContinue
+              if ($svc -and $svc.Status -eq "Running") { break }
+              Start-Sleep -Seconds 2
+          }
+
+          & $ztCli join $netId
+
+      - name: Wait for ZeroTier IP and Push Session to Gist
+        shell: pwsh
+        run: |
+          $netId = "${{ secrets.ZEROTIER_NETWORK_ID }}".Trim()
+          $ztCli = if ($env:ZT_CLI) { $env:ZT_CLI } else { "zerotier-cli" }
+
+          $ztIp = $null
+          for ($i = 0; $i -lt 120; $i++) {
+              $nets = & $ztCli -j listnetworks 2>$null | ConvertFrom-Json
+              foreach ($n in $nets) {
+                  if ($n.id -eq $netId -and $n.status -eq "OK" -and $n.assignedAddresses) {
+                      foreach ($addr in $n.assignedAddresses) {
+                          if ($addr -match "^(\d+\.\d+\.\d+\.\d+)/\d+$") {
+                              $ztIp = $Matches.Item(1)
+                              break
+                          }
+                      }
+                  }
+                  if ($ztIp) { break }
+              }
+              if ($ztIp) { break }
+              if ($i % 10 -eq 0) {
+                  Write-Host "Waiting for ZeroTier network $netId to become OK and assign an IPv4 address (authorize runner in ZeroTier Central if needed)..."
+              }
+              Start-Sleep -Seconds 3
+          }
+
+          if (-not $ztIp) {
+              Write-Error "Timed out waiting for ZeroTier IPv4 address on network $netId."
+              exit 1
+          }
+
+          $localCheck = Test-NetConnection -ComputerName "127.0.0.1" -Port 3389
+          if (-not $localCheck.TcpTestSucceeded) {
+              Write-Error "Local TCP port 3389 is not listening."
+              exit 1
+          }
+
+          $payload = @{
+              files = @{
+                  "rdp_session.json" = @{
+                      content = (@{
+                          run_id   = $env:GITHUB_RUN_ID
+                          tunnel   = "zerotier"
+                          address  = $ztIp
+                          username = $env:RDP_USER
+                          password = $env:RDP_PASSWORD
+                      } | ConvertTo-Json)
+                  }
+              }
+          } | ConvertTo-Json -Depth 3
+
+          $headers = @{
+              Authorization = "Bearer ${{ secrets.GIST_TOKEN }}"
+              Accept        = "application/vnd.github+json"
+          }
+
+          $api = "https://api.github.com"
+          Invoke-RestMethod -Uri "$api/gists/${{ secrets.GIST_ID }}" `
+            -Method Patch -Headers $headers -Body $payload -ContentType "application/json"
+
+          Write-Host "Session pushed to Private Gist. ZeroTier RDP address: $ztIp"
+
+          while ($true) {
+              Write-Host "[$(Get-Date -Format 'u')] ZeroTier RDP active at $ztIp - Running auto-save..."
+              git -C C:\Work add -A
+              git -C C:\Work commit -m "Auto-save $(Get-Date -Format 'u')" 2>$null
+              git -C C:\Work push 2>$null
+              Start-Sleep -Seconds 900
+          }
+
+      - name: Leave ZeroTier and Final Save on Session End
+        if: always()
+        shell: pwsh
+        run: |
+          $netId = "${{ secrets.ZEROTIER_NETWORK_ID }}".Trim()
+          $ztCli = if ($env:ZT_CLI) { $env:ZT_CLI } else { "zerotier-cli" }
+          if ($netId -and (Get-Command $ztCli -ErrorAction SilentlyContinue)) {
+              & $ztCli leave $netId 2>$null | Out-Null
+          }
+
+          if (Test-Path "C:\Work\.git") {
+              Write-Host "Running final backup of C:\Work..."
+              git -C C:\Work add -A
+              git -C C:\Work commit -m "Final save $(Get-Date -Format 'u')" 2>$null
+              git -C C:\Work push
+          }
