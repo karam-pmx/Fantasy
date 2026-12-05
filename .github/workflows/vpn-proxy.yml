@@ -43,7 +43,7 @@ jobs:
           )
           echo "Using free local port: $LOCAL_PORT"
 
-          gost -L "socks5://127.0.0.1:${LOCAL_PORT}" -L "http://127.0.0.1:${LOCAL_PORT}" >/tmp/gost.log 2>&1 &
+          gost -L "socks5://127.0.0.1:${LOCAL_PORT}" >/tmp/gost.log 2>&1 &
           GOST_PID=$!
           sleep 2
 
@@ -129,7 +129,7 @@ jobs:
               raise
           PY
 
-          echo "VPN proxy active at bore.pub:${REMOTE_PORT} (local 127.0.0.1:${LOCAL_PORT}, SOCKS5 & HTTP)"
+          echo "VPN proxy active at bore.pub:${REMOTE_PORT} (local 127.0.0.1:${LOCAL_PORT}, SOCKS5)"
           while kill -0 "$GOST_PID" 2>/dev/null && kill -0 "$BORE_PID" 2>/dev/null; do
             sleep 300
           done
