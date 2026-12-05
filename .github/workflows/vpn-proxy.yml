@@ -1,4 +1,4 @@
-name: VPN Proxy (bore.pub + gost)
+name: VPN Proxy (Serveo + gost)
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Install gost and bore
+      - name: Install gost
         shell: bash
         run: |
           set -euo pipefail
@@ -20,13 +20,7 @@ jobs:
           sudo mv /tmp/gost /usr/local/bin/gost
           sudo chmod +x /usr/local/bin/gost
 
-          BORE_VER="0.5.1"
-          curl -sSL "https://github.com/ekzhang/bore/releases/download/v${BORE_VER}/bore-v${BORE_VER}-x86_64-unknown-linux-musl.tar.gz" -o /tmp/bore.tar.gz
-          tar -xzf /tmp/bore.tar.gz -C /tmp
-          sudo mv /tmp/bore /usr/local/bin/bore
-          sudo chmod +x /usr/local/bin/bore
-
-      - name: Start gost and bore.pub Tunnel, Push to Gist
+      - name: Start gost and Serveo Tunnel, Push to Gist
         shell: bash
         env:
           GIST_ID: "${{ secrets.GIST_ID }}"
@@ -53,38 +47,47 @@ jobs:
             exit 1
           fi
 
+          REMOTE_HOST=""
           REMOTE_PORT=""
           for attempt in 1 2 3 4 5; do
-            : > /tmp/bore.log
-            bore local "$LOCAL_PORT" --to bore.pub >/tmp/bore.log 2>&1 &
-            BORE_PID=$!
+            : > /tmp/serveo.log
+            ssh -o StrictHostKeyChecking=no \
+                -o UserKnownHostsFile=/dev/null \
+                -o ServerAliveInterval=30 \
+                -o ServerAliveCountMax=3 \
+                -o ExitOnForwardFailure=yes \
+                -N -R "0:127.0.0.1:${LOCAL_PORT}" serveo.net >/tmp/serveo.log 2>&1 &
+            SSH_PID=$!
 
             for _ in $(seq 1 20); do
-              if ! kill -0 "$BORE_PID" 2>/dev/null; then
+              if ! kill -0 "$SSH_PID" 2>/dev/null; then
                 break
               fi
-              REMOTE_PORT=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -n1 | cut -d: -f2 || true)
-              if [ -n "$REMOTE_PORT" ]; then
+              ENDPOINT=$(grep -oE '[A-Za-z0-9.-]*serveo\.(net|run):[0-9]+' /tmp/serveo.log | head -n1 || true)
+              if [ -n "$ENDPOINT" ]; then
+                REMOTE_HOST="${ENDPOINT%%:*}"
+                REMOTE_PORT="${ENDPOINT##*:}"
                 break
               fi
               sleep 1
             done
 
-            if [ -n "$REMOTE_PORT" ]; then
+            if [ -n "$REMOTE_HOST" ] && [ -n "$REMOTE_PORT" ]; then
               break
             fi
 
-            kill "$BORE_PID" 2>/dev/null || true
+            kill "$SSH_PID" 2>/dev/null || true
             sleep $((attempt * 2))
           done
 
-          if [ -z "$REMOTE_PORT" ]; then
-            echo "Timed out waiting for bore.pub port:" >&2
-            cat /tmp/bore.log >&2 || true
+          if [ -z "$REMOTE_HOST" ] || [ -z "$REMOTE_PORT" ]; then
+            echo "Timed out waiting for Serveo endpoint:" >&2
+            cat /tmp/serveo.log >&2 || true
             exit 1
           fi
 
           export LOCAL_PORT="$LOCAL_PORT"
+          export REMOTE_HOST="$REMOTE_HOST"
           export REMOTE_PORT="$REMOTE_PORT"
           python3 - << 'PY'
           import json
@@ -99,7 +102,7 @@ jobs:
                   "vpn_session.json": {
                       "content": json.dumps({
                           "run_id": os.environ["GITHUB_RUN_ID"],
-                          "address": "bore.pub",
+                          "address": os.environ["REMOTE_HOST"],
                           "port": port,
                           "socks5_port": port,
                           "http_port": port,
@@ -129,12 +132,12 @@ jobs:
               raise
           PY
 
-          echo "VPN proxy active at bore.pub:${REMOTE_PORT} (local 127.0.0.1:${LOCAL_PORT}, SOCKS5)"
-          while kill -0 "$GOST_PID" 2>/dev/null && kill -0 "$BORE_PID" 2>/dev/null; do
+          echo "VPN proxy active at ${REMOTE_HOST}:${REMOTE_PORT} (local 127.0.0.1:${LOCAL_PORT}, SOCKS5)"
+          while kill -0 "$GOST_PID" 2>/dev/null && kill -0 "$SSH_PID" 2>/dev/null; do
             sleep 300
           done
 
-          echo "Proxy or bore tunnel exited unexpectedly:" >&2
+          echo "Proxy or Serveo tunnel exited unexpectedly:" >&2
           cat /tmp/gost.log >&2 || true
-          cat /tmp/bore.log >&2 || true
+          cat /tmp/serveo.log >&2 || true
           exit 1
