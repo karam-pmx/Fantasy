@@ -1,4 +1,4 @@
-name: VPN Proxy (Twingate + gost)
+name: VPN Proxy (tailcat + gost)
 
 on:
   workflow_dispatch:
@@ -9,7 +9,12 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Install gost
+      - name: Set up Go and install gost + tailcat
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Install gost and tailcat
         shell: bash
         run: |
           set -euo pipefail
@@ -20,18 +25,19 @@ jobs:
           sudo mv /tmp/gost /usr/local/bin/gost
           sudo chmod +x /usr/local/bin/gost
 
-      - name: Start gost, Launch Twingate Connector, and Push to Gist
+          go install github.com/tailscale/tailcat/cmd/tailcat@latest
+          sudo cp "$(go env GOPATH)/bin/tailcat" /usr/local/bin/tailcat
+          sudo chmod +x /usr/local/bin/tailcat
+
+      - name: Start gost and tailcat, Push Session to Gist
         shell: bash
         env:
-          TWINGATE_NETWORK: "${{ secrets.TWINGATE_NETWORK }}"
-          TWINGATE_ACCESS_TOKEN: "${{ secrets.TWINGATE_ACCESS_TOKEN }}"
-          TWINGATE_REFRESH_TOKEN: "${{ secrets.TWINGATE_REFRESH_TOKEN }}"
           GIST_ID: "${{ secrets.GIST_ID }}"
           GITHUB_TOKEN: "${{ secrets.GIST_TOKEN }}"
         run: |
           set -euo pipefail
 
-          for secret_var in TWINGATE_NETWORK TWINGATE_ACCESS_TOKEN TWINGATE_REFRESH_TOKEN GIST_ID GITHUB_TOKEN; do
+          for secret_var in GIST_ID GITHUB_TOKEN; do
             if [ -z "${!secret_var}" ]; then
               echo "Missing required secret: $secret_var" >&2
               exit 1
@@ -52,23 +58,31 @@ jobs:
             exit 1
           fi
 
-          docker rm -f twingate-connector >/dev/null 2>&1 || true
-          docker run -d \
-            --name twingate-connector \
-            --network=host \
-            --env TWINGATE_NETWORK="$TWINGATE_NETWORK" \
-            --env TWINGATE_ACCESS_TOKEN="$TWINGATE_ACCESS_TOKEN" \
-            --env TWINGATE_REFRESH_TOKEN="$TWINGATE_REFRESH_TOKEN" \
-            --env TWINGATE_LOG_LEVEL=3 \
-            twingate/connector:1
+          rm -f /tmp/tailcat.log
+          tailcat serve "${SOCKS_PORT},${HTTP_PORT}" >/tmp/tailcat.log 2>&1 &
+          TC_PID=$!
 
-          sleep 5
-          if ! docker ps --filter "name=twingate-connector" --filter "status=running" | grep -q twingate-connector; then
-            echo "Twingate connector failed to stay running:" >&2
-            docker logs twingate-connector >&2 || true
+          TC_ADDR=""
+          for _ in $(seq 1 30); do
+            if ! kill -0 "$TC_PID" 2>/dev/null; then
+              echo "tailcat exited early:" >&2
+              cat /tmp/tailcat.log >&2 || true
+              exit 1
+            fi
+            TC_ADDR="$(grep -oE 'tc[A-Za-z0-9_-]+' /tmp/tailcat.log | head -n1 || true)"
+            if [ -n "$TC_ADDR" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          if [ -z "$TC_ADDR" ]; then
+            echo "Timed out waiting for tailcat tc... address:" >&2
+            cat /tmp/tailcat.log >&2 || true
             exit 1
           fi
 
+          export TC_ADDR="$TC_ADDR"
           export SOCKS_PORT="$SOCKS_PORT"
           export HTTP_PORT="$HTTP_PORT"
           python3 - << 'PY'
@@ -85,7 +99,7 @@ jobs:
                   "vpn_session.json": {
                       "content": json.dumps({
                           "run_id": os.environ["GITHUB_RUN_ID"],
-                          "address": "gh-proxy.internal",
+                          "address": os.environ["TC_ADDR"],
                           "port": socks_port,
                           "socks5_port": socks_port,
                           "http_port": http_port,
@@ -114,19 +128,19 @@ jobs:
               raise
           PY
 
-          echo "VPN proxy active via Twingate at gh-proxy.internal (SOCKS5: ${SOCKS_PORT}, HTTP: ${HTTP_PORT})"
-          while kill -0 "$GOST_PID" 2>/dev/null && docker ps --filter "name=twingate-connector" --filter "status=running" | grep -q twingate-connector; do
+          echo "tailcat proxy active (address: ${TC_ADDR}, SOCKS5: ${SOCKS_PORT}, HTTP: ${HTTP_PORT})"
+          while kill -0 "$GOST_PID" 2>/dev/null && kill -0 "$TC_PID" 2>/dev/null; do
             sleep 300
           done
 
-          echo "gost or Twingate connector exited unexpectedly:" >&2
+          echo "gost or tailcat exited unexpectedly:" >&2
           cat /tmp/gost.log >&2 || true
-          docker logs twingate-connector >&2 || true
+          cat /tmp/tailcat.log >&2 || true
           exit 1
 
-      - name: Stop Twingate Connector on Exit
+      - name: Stop tailcat and gost on Exit
         if: always()
         shell: bash
         run: |
-          docker stop twingate-connector >/dev/null 2>&1 || true
-          docker rm -f twingate-connector >/dev/null 2>&1 || true
+          pkill -f "tailcat serve" >/dev/null 2>&1 || true
+          pkill -f "gost -L" >/dev/null 2>&1 || true
