@@ -1,0 +1,140 @@
+name: VPN Proxy (ZeroTier + gost)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  socks-http-proxy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Install gost and ZeroTier
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NET_ID="${{ secrets.ZEROTIER_NETWORK_ID }}"
+          if [ -z "$NET_ID" ]; then
+            echo "ZEROTIER_NETWORK_ID secret is empty" >&2
+            exit 1
+          fi
+
+          curl -sSL https://install.zerotier.com | sudo bash
+          sudo systemctl start zerotier-one || true
+          for _ in $(seq 1 20); do
+            if sudo zerotier-cli info >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          GOST_VER="2.11.5"
+          curl -sSL "https://github.com/ginuerzh/gost/releases/download/v${GOST_VER}/gost-linux-amd64-${GOST_VER}.gz" -o /tmp/gost.gz
+          gunzip -f /tmp/gost.gz
+          sudo mv /tmp/gost /usr/local/bin/gost
+          sudo chmod +x /usr/local/bin/gost
+
+          sudo zerotier-cli join "$NET_ID"
+
+      - name: Wait for ZeroTier IP, Start Proxy, and Push to Gist
+        shell: bash
+        env:
+          PROXY_USER: "proxyuser"
+          PROXY_PASS: "${{ github.run_id }}_temp_pass"
+        run: |
+          set -euo pipefail
+
+          NET_ID="${{ secrets.ZEROTIER_NETWORK_ID }}"
+          PROXY_PORT="1080"
+          ZT_IP=""
+
+          for i in $(seq 1 120); do
+            ZT_IP=$(sudo zerotier-cli -j listnetworks | python3 -c '
+import json, sys
+net_id = sys.argv[1]
+data = json.load(sys.stdin)
+for net in data:
+    if net.get("id") == net_id and net.get("status") == "OK":
+        for addr in net.get("assignedAddresses", []):
+            ip = addr.split("/")[0]
+            if "." in ip:
+                print(ip)
+                sys.exit(0)
+' "$NET_ID" || true)
+
+            if [ -n "$ZT_IP" ]; then
+              break
+            fi
+            if [ $((i % 10)) -eq 0 ]; then
+              echo "Waiting for ZeroTier IPv4 on $NET_ID (authorize runner in ZeroTier Central if needed)..."
+            fi
+            sleep 3
+          done
+
+          if [ -z "$ZT_IP" ]; then
+            echo "Timed out waiting for ZeroTier IPv4 address" >&2
+            exit 1
+          fi
+
+          # Listens on all interfaces; ZeroTier Central + private network controls access
+          gost -L "socks5://${PROXY_USER}:${PROXY_PASS}@0.0.0.0:${PROXY_PORT}" \
+               -L "http://${PROXY_USER}:${PROXY_PASS}@0.0.0.0:8080" >/tmp/gost.log 2>&1 &
+          GOST_PID=$!
+          sleep 2
+
+          if ! kill -0 "$GOST_PID" 2>/dev/null; then
+            echo "gost failed to start:" >&2
+            cat /tmp/gost.log >&2 || true
+            exit 1
+          fi
+
+          python3 -c '
+import json, os, urllib.request
+
+payload = {
+    "files": {
+        "vpn_session.json": {
+            "content": json.dumps({
+                "run_id": os.environ["GITHUB_RUN_ID"],
+                "zt_ip": os.environ["ZT_IP"],
+                "socks5_port": 1080,
+                "http_port": 8080,
+                "username": os.environ["PROXY_USER"],
+                "password": os.environ["PROXY_PASS"]
+            }, indent=2)
+        }
+    }
+}
+
+req = urllib.request.Request(
+    f"https://api.github.com/gists/{os.environ[\"GIST_ID\"]}",
+    data=json.dumps(payload).encode("utf-8"),
+    headers={
+        "Authorization": f"Bearer {os.environ[\"GITHUB_TOKEN\"]}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+    },
+    method="PATCH",
+)
+with urllib.request.urlopen(req, timeout=15) as resp:
+    assert resp.status in (200, 201), resp.status
+' GITHUB_TOKEN="${{ secrets.GIST_TOKEN }}" GIST_ID="${{ secrets.GIST_ID }}" ZT_IP="$ZT_IP"
+
+          echo "Proxy active on ZeroTier IP $ZT_IP (SOCKS5: 1080, HTTP: 8080)."
+          while kill -0 "$GOST_PID" 2>/dev/null; do
+            sleep 300
+          done
+
+          echo "gost exited unexpectedly:" >&2
+          cat /tmp/gost.log >&2 || true
+          exit 1
+
+      - name: Leave ZeroTier on Exit
+        if: always()
+        shell: bash
+        run: |
+          NET_ID="${{ secrets.ZEROTIER_NETWORK_ID }}"
+          if [ -n "$NET_ID" ] && command -v zerotier-cli >/dev/null 2>&1; then
+            sudo zerotier-cli leave "$NET_ID" >/dev/null 2>&1 || true
+          fi
