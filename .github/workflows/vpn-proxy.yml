@@ -1,4 +1,4 @@
-name: VPN Proxy (Serveo + gost)
+name: VPN Proxy (Twingate + gost)
 
 on:
   workflow_dispatch:
@@ -20,24 +20,29 @@ jobs:
           sudo mv /tmp/gost /usr/local/bin/gost
           sudo chmod +x /usr/local/bin/gost
 
-      - name: Start gost and Serveo Tunnel, Push to Gist
+      - name: Start gost, Launch Twingate Connector, and Push to Gist
         shell: bash
         env:
+          TWINGATE_NETWORK: "${{ secrets.TWINGATE_NETWORK }}"
+          TWINGATE_ACCESS_TOKEN: "${{ secrets.TWINGATE_ACCESS_TOKEN }}"
+          TWINGATE_REFRESH_TOKEN: "${{ secrets.TWINGATE_REFRESH_TOKEN }}"
           GIST_ID: "${{ secrets.GIST_ID }}"
           GITHUB_TOKEN: "${{ secrets.GIST_TOKEN }}"
         run: |
           set -euo pipefail
 
-          LOCAL_PORT=$(python3 - << 'PY'
-          import socket
-          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-              s.bind(("127.0.0.1", 0))
-              print(s.getsockname()[1])
-          PY
-          )
-          echo "Using free local port: $LOCAL_PORT"
+          for secret_var in TWINGATE_NETWORK TWINGATE_ACCESS_TOKEN TWINGATE_REFRESH_TOKEN GIST_ID GITHUB_TOKEN; do
+            if [ -z "${!secret_var}" ]; then
+              echo "Missing required secret: $secret_var" >&2
+              exit 1
+            fi
+          done
 
-          gost -L "socks5://127.0.0.1:${LOCAL_PORT}" >/tmp/gost.log 2>&1 &
+          SOCKS_PORT="1080"
+          HTTP_PORT="8080"
+
+          gost -L "socks5://127.0.0.1:${SOCKS_PORT}" \
+               -L "http://127.0.0.1:${HTTP_PORT}" >/tmp/gost.log 2>&1 &
           GOST_PID=$!
           sleep 2
 
@@ -47,48 +52,26 @@ jobs:
             exit 1
           fi
 
-          REMOTE_HOST=""
-          REMOTE_PORT=""
-          for attempt in 1 2 3 4 5; do
-            : > /tmp/serveo.log
-            ssh -o StrictHostKeyChecking=no \
-                -o UserKnownHostsFile=/dev/null \
-                -o ServerAliveInterval=30 \
-                -o ServerAliveCountMax=3 \
-                -o ExitOnForwardFailure=yes \
-                -N -R "0:127.0.0.1:${LOCAL_PORT}" serveo.net >/tmp/serveo.log 2>&1 &
-            SSH_PID=$!
+          docker rm -f twingate-connector >/dev/null 2>&1 || true
+          docker run -d \
+            --name twingate-connector \
+            --network=host \
+            --sysctl net.ipv4.ping_group_range="0 2147483647" \
+            --env TWINGATE_NETWORK="$TWINGATE_NETWORK" \
+            --env TWINGATE_ACCESS_TOKEN="$TWINGATE_ACCESS_TOKEN" \
+            --env TWINGATE_REFRESH_TOKEN="$TWINGATE_REFRESH_TOKEN" \
+            --env TWINGATE_LOG_LEVEL=3 \
+            twingate/connector:1
 
-            for _ in $(seq 1 20); do
-              if ! kill -0 "$SSH_PID" 2>/dev/null; then
-                break
-              fi
-              ENDPOINT=$(grep -oE '[A-Za-z0-9.-]*serveo\.(net|run):[0-9]+' /tmp/serveo.log | head -n1 || true)
-              if [ -n "$ENDPOINT" ]; then
-                REMOTE_HOST="${ENDPOINT%%:*}"
-                REMOTE_PORT="${ENDPOINT##*:}"
-                break
-              fi
-              sleep 1
-            done
-
-            if [ -n "$REMOTE_HOST" ] && [ -n "$REMOTE_PORT" ]; then
-              break
-            fi
-
-            kill "$SSH_PID" 2>/dev/null || true
-            sleep $((attempt * 2))
-          done
-
-          if [ -z "$REMOTE_HOST" ] || [ -z "$REMOTE_PORT" ]; then
-            echo "Timed out waiting for Serveo endpoint:" >&2
-            cat /tmp/serveo.log >&2 || true
+          sleep 5
+          if ! docker ps --filter "name=twingate-connector" --filter "status=running" | grep -q twingate-connector; then
+            echo "Twingate connector failed to stay running:" >&2
+            docker logs twingate-connector >&2 || true
             exit 1
           fi
 
-          export LOCAL_PORT="$LOCAL_PORT"
-          export REMOTE_HOST="$REMOTE_HOST"
-          export REMOTE_PORT="$REMOTE_PORT"
+          export SOCKS_PORT="$SOCKS_PORT"
+          export HTTP_PORT="$HTTP_PORT"
           python3 - << 'PY'
           import json
           import os
@@ -96,17 +79,17 @@ jobs:
           import urllib.error
           import urllib.request
 
-          port = int(os.environ["REMOTE_PORT"])
+          socks_port = int(os.environ["SOCKS_PORT"])
+          http_port = int(os.environ["HTTP_PORT"])
           payload = {
               "files": {
                   "vpn_session.json": {
                       "content": json.dumps({
                           "run_id": os.environ["GITHUB_RUN_ID"],
-                          "address": os.environ["REMOTE_HOST"],
-                          "port": port,
-                          "socks5_port": port,
-                          "http_port": port,
-                          "local_port": int(os.environ["LOCAL_PORT"]),
+                          "address": "gh-proxy.internal",
+                          "port": socks_port,
+                          "socks5_port": socks_port,
+                          "http_port": http_port,
                           "username": "",
                           "password": ""
                       }, indent=2)
@@ -132,12 +115,19 @@ jobs:
               raise
           PY
 
-          echo "VPN proxy active at ${REMOTE_HOST}:${REMOTE_PORT} (local 127.0.0.1:${LOCAL_PORT}, SOCKS5)"
-          while kill -0 "$GOST_PID" 2>/dev/null && kill -0 "$SSH_PID" 2>/dev/null; do
+          echo "VPN proxy active via Twingate at gh-proxy.internal (SOCKS5: ${SOCKS_PORT}, HTTP: ${HTTP_PORT})"
+          while kill -0 "$GOST_PID" 2>/dev/null && docker ps --filter "name=twingate-connector" --filter "status=running" | grep -q twingate-connector; do
             sleep 300
           done
 
-          echo "Proxy or Serveo tunnel exited unexpectedly:" >&2
+          echo "gost or Twingate connector exited unexpectedly:" >&2
           cat /tmp/gost.log >&2 || true
-          cat /tmp/serveo.log >&2 || true
+          docker logs twingate-connector >&2 || true
           exit 1
+
+      - name: Stop Twingate Connector on Exit
+        if: always()
+        shell: bash
+        run: |
+          docker stop twingate-connector >/dev/null 2>&1 || true
+          docker rm -f twingate-connector >/dev/null 2>&1 || true
