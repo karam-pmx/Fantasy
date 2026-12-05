@@ -34,13 +34,15 @@ jobs:
         run: |
           set -euo pipefail
 
-          LOCAL_PORT=$(python3 -c '
+          LOCAL_PORT=$(python3 - << 'PY'
           import socket
           with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-          s.bind(("127.0.0.1", 0))
-          print(s.getsockname()[1])
-          ')
+              s.bind(("127.0.0.1", 0))
+              print(s.getsockname()[1])
+          PY
+          )
           echo "Using free local port: $LOCAL_PORT"
+
           gost -L "socks5://127.0.0.1:${LOCAL_PORT}" -L "http://127.0.0.1:${LOCAL_PORT}" >/tmp/gost.log 2>&1 &
           GOST_PID=$!
           sleep 2
@@ -82,8 +84,9 @@ jobs:
             exit 1
           fi
 
+          export LOCAL_PORT="$LOCAL_PORT"
           export REMOTE_PORT="$REMOTE_PORT"
-          python3 -c '
+          python3 - << 'PY'
           import json
           import os
           import sys
@@ -100,6 +103,7 @@ jobs:
                           "port": port,
                           "socks5_port": port,
                           "http_port": port,
+                          "local_port": int(os.environ["LOCAL_PORT"]),
                           "username": "",
                           "password": ""
                       }, indent=2)
@@ -108,10 +112,10 @@ jobs:
           }
 
           req = urllib.request.Request(
-              f"https://api.github.com/gists/{os.environ[\"GIST_ID\"]}",
+              f"https://api.github.com/gists/{os.environ['GIST_ID']}",
               data=json.dumps(payload).encode("utf-8"),
               headers={
-                  "Authorization": f"Bearer {os.environ[\"GITHUB_TOKEN\"]}",
+                  "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
                   "Accept": "application/vnd.github+json",
                   "Content-Type": "application/json",
               },
@@ -121,11 +125,11 @@ jobs:
               with urllib.request.urlopen(req, timeout=15) as resp:
                   assert resp.status in (200, 201), resp.status
           except urllib.error.HTTPError as e:
-              print(f"Gist PATCH failed ({e.code}): {e.read().decode(\"utf-8\", errors=\"replace\")}", file=sys.stderr)
+              print(f"Gist PATCH failed ({e.code}): {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
               raise
-          '
+          PY
 
-          echo "VPN proxy active at bore.pub:${REMOTE_PORT} (SOCKS5 & HTTP)"
+          echo "VPN proxy active at bore.pub:${REMOTE_PORT} (local 127.0.0.1:${LOCAL_PORT}, SOCKS5 & HTTP)"
           while kill -0 "$GOST_PID" 2>/dev/null && kill -0 "$BORE_PID" 2>/dev/null; do
             sleep 300
           done
