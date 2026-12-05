@@ -42,6 +42,8 @@ jobs:
         env:
           PROXY_USER: "proxyuser"
           PROXY_PASS: "${{ github.run_id }}_temp_pass"
+          GIST_ID: "${{ secrets.GIST_ID }}"
+          GITHUB_TOKEN: "${{ secrets.GIST_TOKEN }}"
         run: |
           set -euo pipefail
 
@@ -50,21 +52,18 @@ jobs:
           ZT_IP=""
 
           for i in $(seq 1 120); do
-            ZT_IP=$(sudo zerotier-cli -j listnetworks | python3 - << 'PY' "$NET_ID" || true
-import json
-import sys
-
-net_id = sys.argv[1]
-data = json.load(sys.stdin)
-for net in data:
-    if net.get("id") == net_id and net.get("status") == "OK":
-        for addr in net.get("assignedAddresses", []):
-            ip = addr.split("/")[0]
-            if "." in ip:
-                print(ip)
-                sys.exit(0)
-PY
-)
+            ZT_IP=$(sudo zerotier-cli -j listnetworks | python3 -c '
+          import json, sys
+          net_id = sys.argv[1]
+          data = json.load(sys.stdin)
+          for net in data:
+              if net.get("id") == net_id and net.get("status") == "OK":
+                  for addr in net.get("assignedAddresses", []):
+                      ip = addr.split("/")[0]
+                      if "." in ip:
+                          print(ip)
+                          sys.exit(0)
+            ' "$NET_ID" || true)
 
             if [ -n "$ZT_IP" ]; then
               break
@@ -79,7 +78,9 @@ PY
             echo "Timed out waiting for ZeroTier IPv4 address" >&2
             exit 1
           fi
+          export ZT_IP="$ZT_IP"
 
+          # Listens on all interfaces; ZeroTier Central + private network controls access
           gost -L "socks5://${PROXY_USER}:${PROXY_PASS}@0.0.0.0:${PROXY_PORT}" \
                -L "http://${PROXY_USER}:${PROXY_PASS}@0.0.0.0:8080" >/tmp/gost.log 2>&1 &
           GOST_PID=$!
@@ -91,39 +92,37 @@ PY
             exit 1
           fi
 
-          python3 - << 'PY'
-import json
-import os
-import urllib.request
+          python3 -c '
+          import json, os, urllib.request
 
-payload = {
-    "files": {
-        "vpn_session.json": {
-            "content": json.dumps({
-                "run_id": os.environ["GITHUB_RUN_ID"],
-                "zt_ip": os.environ["ZT_IP"],
-                "socks5_port": 1080,
-                "http_port": 8080,
-                "username": os.environ["PROXY_USER"],
-                "password": os.environ["PROXY_PASS"]
-            }, indent=2)
-        }
-    }
-}
+          payload = {
+              "files": {
+                  "vpn_session.json": {
+                      "content": json.dumps({
+                          "run_id": os.environ["GITHUB_RUN_ID"],
+                          "zt_ip": os.environ["ZT_IP"],
+                          "socks5_port": 1080,
+                          "http_port": 8080,
+                          "username": os.environ["PROXY_USER"],
+                          "password": os.environ["PROXY_PASS"]
+                      }, indent=2)
+                  }
+              }
+          }
 
-req = urllib.request.Request(
-    f"https://api.github.com/gists/{os.environ['GIST_ID']}",
-    data=json.dumps(payload).encode("utf-8"),
-    headers={
-        "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
-        "Accept": "application/vnd.github+json",
-        "Content-Type": "application/json",
-    },
-    method="PATCH",
-)
-with urllib.request.urlopen(req, timeout=15) as resp:
-    assert resp.status in (200, 201), resp.status
-PY
+          req = urllib.request.Request(
+              f"https://api.github.com/gists/{os.environ[\"GIST_ID\"]}",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Authorization": f"Bearer {os.environ[\"GITHUB_TOKEN\"]}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+              },
+              method="PATCH",
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              assert resp.status in (200, 201), resp.status
+          '
 
           echo "Proxy active on ZeroTier IP $ZT_IP (SOCKS5: 1080, HTTP: 8080)."
           while kill -0 "$GOST_PID" 2>/dev/null; do
