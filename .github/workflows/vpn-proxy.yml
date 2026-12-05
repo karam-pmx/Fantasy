@@ -34,7 +34,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          LOCAL_PORT="1080"
+          LOCAL_PORT=$(python3 -c '
+          import socket
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+          s.bind(("127.0.0.1", 0))
+          print(s.getsockname()[1])
+          ')
+          echo "Using free local port: $LOCAL_PORT"
           gost -L "socks5://127.0.0.1:${LOCAL_PORT}" -L "http://127.0.0.1:${LOCAL_PORT}" >/tmp/gost.log 2>&1 &
           GOST_PID=$!
           sleep 2
