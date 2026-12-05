@@ -35,7 +35,7 @@ jobs:
           set -euo pipefail
 
           PROXY_PORT="8080"
-          gost -L "http://${PROXY_USER}:${PROXY_PASS}@127.0.0.1:${PROXY_PORT}" >/tmp/gost.log 2>&1 &
+          gost -L "http://127.0.0.1:${PROXY_PORT}" >/tmp/gost.log 2>&1 &
           GOST_PID=$!
           sleep 2
 
