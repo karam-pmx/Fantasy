@@ -26,7 +26,7 @@ jobs:
           path: |
             /var/cache/apt/archives
             /tmp/browser-debs
-          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v3
+          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v4
           restore-keys: |
             ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-
 
@@ -34,9 +34,9 @@ jobs:
         run: |
           sudo apt-get update
 
-          # Use --no-install-recommends to keep XFCE fast and lightweight, while ensuring session & dbus packages are present
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            xfce4 xfce4-session xfconf xfce4-terminal xfce4-taskmanager \
+          # Install full core XFCE desktop so /etc/xdg/xfce4/ session configs are complete
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            xfce4 xfce4-terminal xfce4-taskmanager \
             xrdp xorgxrdp dbus-x11 x11-xserver-utils \
             mousepad thunar-archive-plugin file-roller \
             curl wget git jq ca-certificates sudo
@@ -83,18 +83,24 @@ jobs:
           sudo sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
           sudo sed -i 's/^KillDisconnected=.*/KillDisconnected=true/' /etc/xrdp/sesman.ini 2>/dev/null || true
 
-          # Clean D-Bus & XDG session launcher for XFCE
-          cat << 'EOF' | sudo tee /etc/skel/.xsession > /dev/null
+          # Override /etc/xrdp/startwm.sh so xrdp always launches a clean D-Bus + XFCE session
+          cat << 'EOF' | sudo tee /etc/xrdp/startwm.sh > /dev/null
           #!/bin/sh
           unset SESSION_MANAGER
           unset DBUS_SESSION_BUS_ADDRESS
-          export XDG_CONFIG_DIRS="/etc/xdg:/etc"
+          export XDG_CONFIG_DIRS="/etc/xdg"
+          export XDG_DATA_DIRS="/usr/local/share:/usr/share"
           export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
           mkdir -p "$XDG_RUNTIME_DIR"
           chmod 700 "$XDG_RUNTIME_DIR"
-          exec dbus-run-session -- xfce4-session
+          exec dbus-run-session -- startxfce4
           EOF
+          sudo chmod +x /etc/xrdp/startwm.sh
+
+          cp /etc/xrdp/startwm.sh /tmp/startwm.sh.bak
+          sudo cp /tmp/startwm.sh.bak /etc/skel/.xsession
           sudo chmod +x /etc/skel/.xsession
+          rm -f /tmp/startwm.sh.bak
 
           sudo systemctl enable xrdp xrdp-sesman
           sudo systemctl start xrdp-sesman xrdp
