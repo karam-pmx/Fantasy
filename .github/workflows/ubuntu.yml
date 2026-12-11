@@ -100,8 +100,8 @@ jobs:
           echo "RDP_USER=$RDP_USER" >> $GITHUB_ENV
           echo "RDP_PASSWORD=$RDP_PASSWORD" >> $GITHUB_ENV
 
-          - name: Restore Saved Work & Create Desktop Shortcuts
-          run: |
+      - name: Restore Saved Work & Create Desktop Shortcuts
+        run: |
           REPO_URL="https://x-access-token:${{ secrets.GIST_TOKEN }}@github.com/${{ github.repository_owner }}/storage.git"
           WORK_DIR="/home/$RDP_USER/Work"
           DESKTOP_DIR="/home/$RDP_USER/Desktop"
@@ -220,9 +220,9 @@ jobs:
           echo "cloudflared process exited unexpectedly."
           exit 1
 
-          - name: Final Save on Session End
-           if: always()
-          run: |
+      - name: Final Save on Session End
+        if: always()
+        run: |
           TARGET_USER="${RDP_USER:-rdpuser}"
           WORK_DIR="/home/$TARGET_USER/Work"
           if [ -d "$WORK_DIR/.git" ] && id "$TARGET_USER" >/dev/null 2>&1; then
