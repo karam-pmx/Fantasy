@@ -34,7 +34,7 @@ jobs:
         run: |
           sudo apt-get update
 
-          # Install full core XFCE desktop so /etc/xdg/xfce4/ session configs are complete
+          # Install full core XFCE desktop components and xrdp
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             xfce4 xfce4-terminal xfce4-taskmanager \
             xrdp xorgxrdp dbus-x11 x11-xserver-utils \
@@ -66,7 +66,8 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y firefox
           fi
 
-          # Allow X server to start in non-console / container environments
+          # Grant xrdp access to TLS cert and allow X server startup
+          sudo adduser xrdp ssl-cert || true
           cat << 'EOF' | sudo tee /etc/X11/Xwrapper.config > /dev/null
           allowed_users=anybody
           needs_root_rights=yes
@@ -83,42 +84,42 @@ jobs:
           sudo sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
           sudo sed -i 's/^KillDisconnected=.*/KillDisconnected=true/' /etc/xrdp/sesman.ini 2>/dev/null || true
 
-          # Ensure explicit Failsafe session XML exists under /etc/xdg/xfce4/
-          sudo mkdir -p /etc/xdg/xfce4/xfconf/xfce-perchannel-xml
-          cat << 'EOF' | sudo tee /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml > /dev/null
-          <?xml version="1.0" encoding="UTF-8"?>
-          <channel name="xfce4-session" version="1.0">
-            <property name="general" type="empty">
-              <property name="Failsafe" type="empty">
-                <property name="SessionName" type="string" value="Failsafe"/>
-              </property>
-            </property>
-          </channel>
-          EOF
-
-          # Override /etc/xrdp/startwm.sh to launch a dedicated session dbus-daemon + xfce4-session
+          # Launch XFCE components directly inside dbus-run-session (bypasses xfce4-session failsafe bug)
           cat << 'EOF' | sudo tee /etc/xrdp/startwm.sh > /dev/null
           #!/bin/sh
           unset SESSION_MANAGER
           unset DBUS_SESSION_BUS_ADDRESS
-          export XDG_CONFIG_DIRS="/etc/xdg:/etc"
+          export XDG_CONFIG_DIRS="/etc/xdg"
           export XDG_DATA_DIRS="/usr/local/share:/usr/share"
-          export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
-          mkdir -p "$XDG_RUNTIME_DIR"
-          chmod 700 "$XDG_RUNTIME_DIR"
+          export XDG_CURRENT_DESKTOP="XFCE"
+          export DESKTOP_SESSION="xfce"
 
-          DBUS_SESSION_BUS_ADDRESS="$(dbus-daemon --session --fork --print-address)"
-          export DBUS_SESSION_BUS_ADDRESS
-          exec xfce4-session
+          if [ -z "$XDG_RUNTIME_DIR" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
+            export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+            mkdir -p "$XDG_RUNTIME_DIR"
+            chmod 700 "$XDG_RUNTIME_DIR"
+          fi
+
+          exec dbus-run-session -- sh -c '
+            for d in /usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd /usr/lib/xfce4/xfconf/xfconfd; do
+              if [ -x "$d" ]; then
+                "$d" &
+                break
+              fi
+            done
+            sleep 0.5
+            xfsettingsd --sm-client-disable &
+            xfce4-panel --sm-client-disable &
+            xfdesktop --sm-client-disable &
+            exec xfwm4 --compositor=off
+          '
           EOF
           sudo chmod +x /etc/xrdp/startwm.sh
 
-          cp /etc/xrdp/startwm.sh /tmp/startwm.sh.bak
-          sudo cp /tmp/startwm.sh.bak /etc/skel/.xsession
-          sudo chmod +x /etc/skel/.xsession
-          rm -f /tmp/startwm.sh.bak
-
-          ls -la /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/ || true
+          # Verify core desktop binaries are installed
+          for bin in xfwm4 xfce4-panel xfdesktop xfsettingsd dbus-run-session; do
+            command -v "$bin" >/dev/null || { echo "Missing required binary: $bin"; exit 1; }
+          done
 
           sudo systemctl enable xrdp xrdp-sesman
           sudo systemctl start xrdp-sesman xrdp
@@ -133,7 +134,7 @@ jobs:
           sudo usermod -aG sudo "$RDP_USER"
           echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/$RDP_USER
 
-          # Configure clean XFCE session without compositor lag
+          # Configure clean XFCE window manager without compositor lag
           sudo -H -u "$RDP_USER" mkdir -p /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml
           cat << 'EOF' | sudo tee /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml > /dev/null
           <?xml version="1.0" encoding="UTF-8"?>
@@ -144,8 +145,6 @@ jobs:
           </channel>
           EOF
 
-          sudo cp /etc/skel/.xsession /home/$RDP_USER/.xsession
-          sudo chmod +x /home/$RDP_USER/.xsession
           sudo chown -R $RDP_USER:$RDP_USER /home/$RDP_USER
 
           echo "RDP_USER=$RDP_USER" >> $GITHUB_ENV
