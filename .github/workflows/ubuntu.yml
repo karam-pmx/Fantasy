@@ -100,14 +100,17 @@ jobs:
           echo "RDP_USER=$RDP_USER" >> $GITHUB_ENV
           echo "RDP_PASSWORD=$RDP_PASSWORD" >> $GITHUB_ENV
 
-      - name: Restore Saved Work & Create Desktop Shortcuts
-        run: |
+          - name: Restore Saved Work & Create Desktop Shortcuts
+          run: |
           REPO_URL="https://x-access-token:${{ secrets.GIST_TOKEN }}@github.com/${{ github.repository_owner }}/storage.git"
           WORK_DIR="/home/$RDP_USER/Work"
           DESKTOP_DIR="/home/$RDP_USER/Desktop"
 
+          cd /tmp
           sudo -u "$RDP_USER" mkdir -p "$DESKTOP_DIR"
-          if ! sudo -u "$RDP_USER" git clone "$REPO_URL" "$WORK_DIR"; then
+          sudo -u "$RDP_USER" git config --global --add safe.directory "$WORK_DIR"
+
+          if ! sudo -u "$RDP_USER" git -C /tmp clone "$REPO_URL" "$WORK_DIR"; then
             echo "Failed to clone storage repository. Ensure it exists and GIST_TOKEN has repo scope."
             exit 1
           fi
@@ -115,10 +118,8 @@ jobs:
           sudo -u "$RDP_USER" git -C "$WORK_DIR" config user.name "storage"
           sudo -u "$RDP_USER" git -C "$WORK_DIR" config user.email "backup@github.com"
 
-          # Symlink to Saved Work on Desktop
-          sudo -u "$RDP_USER" ln -s "$WORK_DIR" "$DESKTOP_DIR/Saved Work"
+          sudo -u "$RDP_USER" ln -sfn "$WORK_DIR" "$DESKTOP_DIR/Saved Work"
 
-          # "Save Now" Desktop Launcher
           cat << 'EOF' | sudo tee "$DESKTOP_DIR/Save Now.desktop" > /dev/null
           [Desktop Entry]
           Version=1.0
@@ -219,13 +220,15 @@ jobs:
           echo "cloudflared process exited unexpectedly."
           exit 1
 
-      - name: Final Save on Session End
-        if: always()
-        run: |
-          WORK_DIR="/home/$RDP_USER/Work"
-          if [ -d "$WORK_DIR/.git" ]; then
+          - name: Final Save on Session End
+           if: always()
+          run: |
+          TARGET_USER="${RDP_USER:-rdpuser}"
+          WORK_DIR="/home/$TARGET_USER/Work"
+          if [ -d "$WORK_DIR/.git" ] && id "$TARGET_USER" >/dev/null 2>&1; then
+            cd /tmp
             echo "Running final backup of $WORK_DIR..."
-            sudo -u "$RDP_USER" git -C "$WORK_DIR" add -A
-            sudo -u "$RDP_USER" git -C "$WORK_DIR" commit -m "Final save $(date -u)" 2>/dev/null || true
-            sudo -u "$RDP_USER" git -C "$WORK_DIR" push || true
+            sudo -u "$TARGET_USER" git -C "$WORK_DIR" add -A
+            sudo -u "$TARGET_USER" git -C "$WORK_DIR" commit -m "Final save $(date -u)" 2>/dev/null || true
+            sudo -u "$TARGET_USER" git -C "$WORK_DIR" push || true
           fi
