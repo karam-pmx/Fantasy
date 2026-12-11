@@ -26,7 +26,7 @@ jobs:
           path: |
             /var/cache/apt/archives
             /tmp/browser-debs
-          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v5
+          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v6
           restore-keys: |
             ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-
 
@@ -83,7 +83,20 @@ jobs:
           sudo sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
           sudo sed -i 's/^KillDisconnected=.*/KillDisconnected=true/' /etc/xrdp/sesman.ini 2>/dev/null || true
 
-          # Override /etc/xrdp/startwm.sh with explicit /etc XDG_CONFIG_DIRS and D-Bus initialization
+          # Ensure explicit Failsafe session XML exists under /etc/xdg/xfce4/
+          sudo mkdir -p /etc/xdg/xfce4/xfconf/xfce-perchannel-xml
+          cat << 'EOF' | sudo tee /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml > /dev/null
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-session" version="1.0">
+            <property name="general" type="empty">
+              <property name="Failsafe" type="empty">
+                <property name="SessionName" type="string" value="Failsafe"/>
+              </property>
+            </property>
+          </channel>
+          EOF
+
+          # Override /etc/xrdp/startwm.sh to launch a dedicated session dbus-daemon + xfce4-session
           cat << 'EOF' | sudo tee /etc/xrdp/startwm.sh > /dev/null
           #!/bin/sh
           unset SESSION_MANAGER
@@ -94,13 +107,8 @@ jobs:
           mkdir -p "$XDG_RUNTIME_DIR"
           chmod 700 "$XDG_RUNTIME_DIR"
 
-          if command -v dbus-run-session >/dev/null 2>&1; then
-            exec dbus-run-session -- xfce4-session
-          fi
-
-          eval "$(dbus-launch --sh-syntax)"
+          DBUS_SESSION_BUS_ADDRESS="$(dbus-daemon --session --fork --print-address)"
           export DBUS_SESSION_BUS_ADDRESS
-          export DBUS_SESSION_BUS_PID
           exec xfce4-session
           EOF
           sudo chmod +x /etc/xrdp/startwm.sh
@@ -110,7 +118,6 @@ jobs:
           sudo chmod +x /etc/skel/.xsession
           rm -f /tmp/startwm.sh.bak
 
-          # Verify XFCE session configs exist
           ls -la /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/ || true
 
           sudo systemctl enable xrdp xrdp-sesman
