@@ -26,7 +26,7 @@ jobs:
           path: |
             /var/cache/apt/archives
             /tmp/browser-debs
-          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v6
+          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v7
           restore-keys: |
             ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-
 
@@ -34,9 +34,9 @@ jobs:
         run: |
           sudo apt-get update
 
-          # Install full core XFCE desktop components and xrdp
+          # Install full core XFCE desktop components, xterm fallback, and xrdp
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            xfce4 xfce4-terminal xfce4-taskmanager \
+            xfce4 xfce4-terminal xterm xfce4-taskmanager \
             xrdp xorgxrdp dbus-x11 x11-xserver-utils \
             mousepad thunar-archive-plugin file-roller \
             curl wget git jq ca-certificates sudo
@@ -84,7 +84,7 @@ jobs:
           sudo sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
           sudo sed -i 's/^KillDisconnected=.*/KillDisconnected=true/' /etc/xrdp/sesman.ini 2>/dev/null || true
 
-          # Launch XFCE components directly inside dbus-run-session (bypasses xfce4-session failsafe bug)
+          # Launch XFCE components directly inside dbus-run-session with dynamic xfconfd lookup
           cat << 'EOF' | sudo tee /etc/xrdp/startwm.sh > /dev/null
           #!/bin/sh
           unset SESSION_MANAGER
@@ -101,13 +101,11 @@ jobs:
           fi
 
           exec dbus-run-session -- sh -c '
-            for d in /usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd /usr/lib/xfce4/xfconf/xfconfd; do
-              if [ -x "$d" ]; then
-                "$d" &
-                break
-              fi
-            done
-            sleep 0.5
+            XFCONFD=$(find /usr/lib -name xfconfd -type f -executable 2>/dev/null | head -n 1)
+            if [ -n "$XFCONFD" ]; then
+              "$XFCONFD" &
+              sleep 1
+            fi
             xfsettingsd --sm-client-disable &
             xfce4-panel --sm-client-disable &
             xfdesktop --sm-client-disable &
@@ -117,7 +115,7 @@ jobs:
           sudo chmod +x /etc/xrdp/startwm.sh
 
           # Verify core desktop binaries are installed
-          for bin in xfwm4 xfce4-panel xfdesktop xfsettingsd dbus-run-session; do
+          for bin in xfwm4 xfce4-panel xfdesktop xfsettingsd dbus-run-session xterm; do
             command -v "$bin" >/dev/null || { echo "Missing required binary: $bin"; exit 1; }
           done
 
@@ -134,7 +132,7 @@ jobs:
           sudo usermod -aG sudo "$RDP_USER"
           echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/$RDP_USER
 
-          # Configure clean XFCE window manager without compositor lag
+          # Configure clean XFCE window manager and pre-populate default panel layout
           sudo -H -u "$RDP_USER" mkdir -p /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml
           cat << 'EOF' | sudo tee /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml > /dev/null
           <?xml version="1.0" encoding="UTF-8"?>
@@ -144,6 +142,11 @@ jobs:
             </property>
           </channel>
           EOF
+
+          DEFAULT_PANEL=$(find /etc/xdg -name xfce4-panel.xml 2>/dev/null | head -n 1)
+          if [ -n "$DEFAULT_PANEL" ]; then
+            sudo cp "$DEFAULT_PANEL" /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml
+          fi
 
           sudo chown -R $RDP_USER:$RDP_USER /home/$RDP_USER
 
@@ -170,6 +173,17 @@ jobs:
 
           sudo -H -u "$RDP_USER" ln -sfn "$WORK_DIR" "$DESKTOP_DIR/Saved Work"
 
+          cat << 'EOF' | sudo tee "$DESKTOP_DIR/Terminal.desktop" > /dev/null
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=Terminal
+          Comment=Open Terminal
+          Exec=bash -c 'xfce4-terminal --disable-server || xterm'
+          Icon=utilities-terminal
+          Terminal=false
+          EOF
+
           cat << 'EOF' | sudo tee "$DESKTOP_DIR/Save Now.desktop" > /dev/null
           [Desktop Entry]
           Version=1.0
@@ -181,7 +195,7 @@ jobs:
           Terminal=true
           EOF
 
-          sudo chmod +x "$DESKTOP_DIR/Save Now.desktop"
+          sudo chmod +x "$DESKTOP_DIR/Terminal.desktop" "$DESKTOP_DIR/Save Now.desktop"
           sudo chown -R "$RDP_USER:$RDP_USER" "$DESKTOP_DIR" "$WORK_DIR"
 
       - name: Install cloudflared CLI
