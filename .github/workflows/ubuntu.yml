@@ -1,0 +1,231 @@
+name: Ubuntu RDP (Cloudflared)
+
+on:
+  workflow_dispatch:
+    inputs:
+      browser:
+        description: "Browser to install (none, chrome, firefox, or both)"
+        required: false
+        default: "chrome"
+        type: choice
+        options:
+          - none
+          - chrome
+          - firefox
+          - both
+
+jobs:
+  secure-rdp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Cache APT & Browser .deb Packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            /tmp/browser-debs
+          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v1
+          restore-keys: |
+            ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Desktop Environment (XFCE), xrdp & Browsers
+        run: |
+          sudo apt-get update
+
+          # Use --no-install-recommends to keep XFCE fast and lightweight
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            xfce4 xfce4-terminal xfce4-taskmanager xrdp dbus-x11 \
+            mousepad thunar-archive-plugin file-roller \
+            curl wget git jq ca-certificates sudo
+
+          BROWSER="${{ github.event.inputs.browser || 'chrome' }}"
+          mkdir -p /tmp/browser-debs
+
+          if [[ "$BROWSER" == "chrome" || "$BROWSER" == "both" ]]; then
+            if [ ! -f /tmp/browser-debs/google-chrome-stable_current_amd64.deb ]; then
+              curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+                -o /tmp/browser-debs/google-chrome-stable_current_amd64.deb
+            fi
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+              /tmp/browser-debs/google-chrome-stable_current_amd64.deb
+          fi
+
+          if [[ "$BROWSER" == "firefox" || "$BROWSER" == "both" ]]; then
+            # Install Mozilla's official .deb package (avoids slow Ubuntu snap install)
+            sudo install -d -m 0755 /etc/apt/keyrings
+            wget -q https://packages.mozilla.org/apt/repo-signing-key.gpg -O- | \
+              sudo tee /etc/apt/keyrings/packages.mozilla.org.asc > /dev/null
+            echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" | \
+              sudo tee /etc/apt/sources.list.d/mozilla.list > /dev/null
+            printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' | \
+              sudo tee /etc/apt/preferences.d/mozilla > /dev/null
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y firefox
+          fi
+
+          # Optimize xrdp performance and color depth
+          sudo sed -i 's/max_bpp=32/max_bpp=24/g' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/use_compression=yes/use_compression=yes/g' /etc/xrdp/xrdp.ini
+          echo "xfce4-session" | sudo tee /etc/skel/.xsession
+
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
+
+      - name: Create RDP User with Secure Password
+        run: |
+          RDP_USER="rdpuser"
+          RDP_PASSWORD=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9!@#$%^&*' | head -c 16)
+
+          sudo useradd -m -s /bin/bash "$RDP_USER"
+          echo "$RDP_USER:$RDP_PASSWORD" | sudo chpasswd
+          sudo usermod -aG sudo "$RDP_USER"
+          echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/$RDP_USER
+
+          # Configure clean XFCE session without screen lock or compositor lag
+          sudo -u "$RDP_USER" mkdir -p /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml
+          cat << 'EOF' | sudo tee /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml > /dev/null
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfwm4" version="1.0">
+            <property name="general" type="empty">
+              <property name="use_compositing" type="bool" value="false"/>
+            </property>
+          </channel>
+          EOF
+
+          echo "xfce4-session" | sudo tee /home/$RDP_USER/.xsession
+          sudo chown -R $RDP_USER:$RDP_USER /home/$RDP_USER
+
+          echo "RDP_USER=$RDP_USER" >> $GITHUB_ENV
+          echo "RDP_PASSWORD=$RDP_PASSWORD" >> $GITHUB_ENV
+
+      - name: Restore Saved Work & Create Desktop Shortcuts
+        run: |
+          REPO_URL="https://x-access-token:${{ secrets.GIST_TOKEN }}@github.com/${{ github.repository_owner }}/storage.git"
+          WORK_DIR="/home/$RDP_USER/Work"
+          DESKTOP_DIR="/home/$RDP_USER/Desktop"
+
+          sudo -u "$RDP_USER" mkdir -p "$DESKTOP_DIR"
+          if ! sudo -u "$RDP_USER" git clone "$REPO_URL" "$WORK_DIR"; then
+            echo "Failed to clone storage repository. Ensure it exists and GIST_TOKEN has repo scope."
+            exit 1
+          fi
+
+          sudo -u "$RDP_USER" git -C "$WORK_DIR" config user.name "storage"
+          sudo -u "$RDP_USER" git -C "$WORK_DIR" config user.email "backup@github.com"
+
+          # Symlink to Saved Work on Desktop
+          sudo -u "$RDP_USER" ln -s "$WORK_DIR" "$DESKTOP_DIR/Saved Work"
+
+          # "Save Now" Desktop Launcher
+          cat << 'EOF' | sudo tee "$DESKTOP_DIR/Save Now.desktop" > /dev/null
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=Save Now
+          Comment=Sync Work folder to GitHub
+          Exec=bash -c 'cd ~/Work && git add -A && git commit -m "Manual save $(date)" && git push; echo "Done! Closing in 3s..."; sleep 3'
+          Icon=document-save
+          Terminal=true
+          EOF
+
+          sudo chmod +x "$DESKTOP_DIR/Save Now.desktop"
+          sudo chown -R "$RDP_USER:$RDP_USER" "$DESKTOP_DIR" "$WORK_DIR"
+
+      - name: Install cloudflared CLI
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+
+      - name: Start cloudflared Tunnel and Verify RDP
+        run: |
+          if ! ss -tln | grep -q ":3389 "; then
+            echo "Local TCP port 3389 is not listening."
+            exit 1
+          fi
+
+          LOG_FILE="/tmp/cloudflared.log"
+          TUNNEL_HOST=""
+          MAX_ATTEMPTS=5
+
+          for ((attempt=1; attempt<=MAX_ATTEMPTS; attempt++)); do
+            echo "Starting cloudflared tunnel (attempt $attempt of $MAX_ATTEMPTS)..."
+            pkill -f "cloudflared tunnel" || true
+            rm -f "$LOG_FILE"
+
+            cloudflared tunnel --no-autoupdate --url tcp://127.0.0.1:3389 > "$LOG_FILE" 2>&1 &
+            CF_PID=$!
+
+            for ((i=0; i<30; i++)); do
+              if ! kill -0 $CF_PID 2>/dev/null; then
+                echo "Attempt $attempt failed: cloudflared exited prematurely."
+                cat "$LOG_FILE"
+                break
+              fi
+
+              TUNNEL_HOST=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$LOG_FILE" | head -n 1 | sed 's|https://||')
+              if [ -n "$TUNNEL_HOST" ]; then
+                break
+              fi
+              sleep 1
+            done
+
+            if [ -n "$TUNNEL_HOST" ]; then
+              break
+            fi
+
+            if [ $attempt -lt $MAX_ATTEMPTS ]; then
+              DELAY=$((attempt * 3))
+              echo "Waiting $DELAY seconds before retrying..."
+              sleep $DELAY
+            fi
+          done
+
+          if [ -z "$TUNNEL_HOST" ]; then
+            echo "Timed out waiting for trycloudflare.com URL."
+            cat "$LOG_FILE"
+            exit 1
+          fi
+
+          # Push live connection details to Private Gist
+          JSON_CONTENT=$(jq -n \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg tunnel "cloudflared" \
+            --arg address "$TUNNEL_HOST" \
+            --arg username "$RDP_USER" \
+            --arg password "$RDP_PASSWORD" \
+            '{run_id: $run_id, tunnel: $tunnel, address: $address, username: $username, password: $password}')
+
+          PAYLOAD=$(jq -n --arg content "$JSON_CONTENT" '{files: {"rdp_session.json": {content: $content}}}')
+
+          curl -fsSL -X PATCH "https://api.github.com/gists/${{ secrets.GIST_ID }}" \
+            -H "Authorization: Bearer ${{ secrets.GIST_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            -d "$PAYLOAD" > /dev/null
+
+          echo "Session pushed to Private Gist ($TUNNEL_HOST). Waiting for client..."
+
+          WORK_DIR="/home/$RDP_USER/Work"
+          while kill -0 $CF_PID 2>/dev/null; do
+            echo "[$(date -u)] Tunnel active at $TUNNEL_HOST - Running auto-save..."
+            sudo -u "$RDP_USER" git -C "$WORK_DIR" add -A
+            sudo -u "$RDP_USER" git -C "$WORK_DIR" commit -m "Auto-save $(date -u)" 2>/dev/null || true
+            sudo -u "$RDP_USER" git -C "$WORK_DIR" push 2>/dev/null || true
+            sleep 900
+          done
+
+          echo "cloudflared process exited unexpectedly."
+          exit 1
+
+      - name: Final Save on Session End
+        if: always()
+        run: |
+          WORK_DIR="/home/$RDP_USER/Work"
+          if [ -d "$WORK_DIR/.git" ]; then
+            echo "Running final backup of $WORK_DIR..."
+            sudo -u "$RDP_USER" git -C "$WORK_DIR" add -A
+            sudo -u "$RDP_USER" git -C "$WORK_DIR" commit -m "Final save $(date -u)" 2>/dev/null || true
+            sudo -u "$RDP_USER" git -C "$WORK_DIR" push || true
+          fi
