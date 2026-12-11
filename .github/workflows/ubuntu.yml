@@ -65,13 +65,20 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y firefox
           fi
 
-          # Optimize xrdp performance and color depth
-          sudo sed -i 's/max_bpp=32/max_bpp=24/g' /etc/xrdp/xrdp.ini
-          sudo sed -i 's/use_compression=yes/use_compression=yes/g' /etc/xrdp/xrdp.ini
-          echo "xfce4-session" | sudo tee /etc/skel/.xsession
+          # Stop services and clear any stale session locks before configuring
+          sudo systemctl stop xrdp xrdp-sesman || true
+          sudo rm -rf /var/run/xrdp/* /tmp/.X11-unix/* /tmp/.X*-lock 2>/dev/null || true
 
-          sudo systemctl enable xrdp
-          sudo systemctl restart xrdp
+          # Optimize xrdp performance, security, and disconnected session handling
+          sudo sed -i 's/^max_bpp=.*/max_bpp=24/' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/^use_compression=.*/use_compression=yes/' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/^security_layer=.*/security_layer=negotiate/' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/^KillDisconnected=.*/KillDisconnected=true/' /etc/xrdp/sesman.ini 2>/dev/null || true
+
+          echo "xfce4-session" | sudo tee /etc/skel/.xsession
+          sudo systemctl enable xrdp xrdp-sesman
+          sudo systemctl start xrdp-sesman xrdp
 
       - name: Create RDP User with Secure Password
         run: |
@@ -83,8 +90,8 @@ jobs:
           sudo usermod -aG sudo "$RDP_USER"
           echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/$RDP_USER
 
-          # Configure clean XFCE session without screen lock or compositor lag
-          sudo -u "$RDP_USER" mkdir -p /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml
+          # Configure clean XFCE session without compositor lag
+          sudo -H -u "$RDP_USER" mkdir -p /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml
           cat << 'EOF' | sudo tee /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml > /dev/null
           <?xml version="1.0" encoding="UTF-8"?>
           <channel name="xfwm4" version="1.0">
@@ -107,18 +114,18 @@ jobs:
           DESKTOP_DIR="/home/$RDP_USER/Desktop"
 
           cd /tmp
-          sudo -u "$RDP_USER" mkdir -p "$DESKTOP_DIR"
-          sudo -u "$RDP_USER" git config --global --add safe.directory "$WORK_DIR"
+          sudo -H -u "$RDP_USER" mkdir -p "$DESKTOP_DIR"
+          sudo -H -u "$RDP_USER" git config --global --add safe.directory "$WORK_DIR"
 
-          if ! sudo -u "$RDP_USER" git -C /tmp clone "$REPO_URL" "$WORK_DIR"; then
+          if ! sudo -H -u "$RDP_USER" git -C /tmp clone "$REPO_URL" "$WORK_DIR"; then
             echo "Failed to clone storage repository. Ensure it exists and GIST_TOKEN has repo scope."
             exit 1
           fi
 
-          sudo -u "$RDP_USER" git -C "$WORK_DIR" config user.name "storage"
-          sudo -u "$RDP_USER" git -C "$WORK_DIR" config user.email "backup@github.com"
+          sudo -H -u "$RDP_USER" git -C "$WORK_DIR" config user.name "storage"
+          sudo -H -u "$RDP_USER" git -C "$WORK_DIR" config user.email "backup@github.com"
 
-          sudo -u "$RDP_USER" ln -sfn "$WORK_DIR" "$DESKTOP_DIR/Saved Work"
+          sudo -H -u "$RDP_USER" ln -sfn "$WORK_DIR" "$DESKTOP_DIR/Saved Work"
 
           cat << 'EOF' | sudo tee "$DESKTOP_DIR/Save Now.desktop" > /dev/null
           [Desktop Entry]
@@ -209,11 +216,12 @@ jobs:
           echo "Session pushed to Private Gist ($TUNNEL_HOST). Waiting for client..."
 
           WORK_DIR="/home/$RDP_USER/Work"
+          cd /tmp
           while kill -0 $CF_PID 2>/dev/null; do
             echo "[$(date -u)] Tunnel active at $TUNNEL_HOST - Running auto-save..."
-            sudo -u "$RDP_USER" git -C "$WORK_DIR" add -A
-            sudo -u "$RDP_USER" git -C "$WORK_DIR" commit -m "Auto-save $(date -u)" 2>/dev/null || true
-            sudo -u "$RDP_USER" git -C "$WORK_DIR" push 2>/dev/null || true
+            sudo -H -u "$RDP_USER" git -C "$WORK_DIR" add -A
+            sudo -H -u "$RDP_USER" git -C "$WORK_DIR" commit -m "Auto-save $(date -u)" 2>/dev/null || true
+            sudo -H -u "$RDP_USER" git -C "$WORK_DIR" push 2>/dev/null || true
             sleep 900
           done
 
@@ -228,7 +236,7 @@ jobs:
           if [ -d "$WORK_DIR/.git" ] && id "$TARGET_USER" >/dev/null 2>&1; then
             cd /tmp
             echo "Running final backup of $WORK_DIR..."
-            sudo -u "$TARGET_USER" git -C "$WORK_DIR" add -A
-            sudo -u "$TARGET_USER" git -C "$WORK_DIR" commit -m "Final save $(date -u)" 2>/dev/null || true
-            sudo -u "$TARGET_USER" git -C "$WORK_DIR" push || true
+            sudo -H -u "$TARGET_USER" git -C "$WORK_DIR" add -A
+            sudo -H -u "$TARGET_USER" git -C "$WORK_DIR" commit -m "Final save $(date -u)" 2>/dev/null || true
+            sudo -H -u "$TARGET_USER" git -C "$WORK_DIR" push || true
           fi
