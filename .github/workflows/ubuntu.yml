@@ -26,7 +26,7 @@ jobs:
           path: |
             /var/cache/apt/archives
             /tmp/browser-debs
-          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v2
+          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v3
           restore-keys: |
             ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-
 
@@ -34,9 +34,10 @@ jobs:
         run: |
           sudo apt-get update
 
-          # Use --no-install-recommends to keep XFCE fast and lightweight
+          # Use --no-install-recommends to keep XFCE fast and lightweight, while ensuring session & dbus packages are present
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            xfce4 xfce4-terminal xfce4-taskmanager xrdp xorgxrdp dbus-x11 \
+            xfce4 xfce4-session xfconf xfce4-terminal xfce4-taskmanager \
+            xrdp xorgxrdp dbus-x11 x11-xserver-utils \
             mousepad thunar-archive-plugin file-roller \
             curl wget git jq ca-certificates sudo
 
@@ -82,7 +83,19 @@ jobs:
           sudo sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
           sudo sed -i 's/^KillDisconnected=.*/KillDisconnected=true/' /etc/xrdp/sesman.ini 2>/dev/null || true
 
-          echo "startxfce4" | sudo tee /etc/skel/.xsession
+          # Clean D-Bus & XDG session launcher for XFCE
+          cat << 'EOF' | sudo tee /etc/skel/.xsession > /dev/null
+          #!/bin/sh
+          unset SESSION_MANAGER
+          unset DBUS_SESSION_BUS_ADDRESS
+          export XDG_CONFIG_DIRS="/etc/xdg:/etc"
+          export XDG_RUNTIME_DIR="/tmp/runtime-$(id -u)"
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          exec dbus-run-session -- xfce4-session
+          EOF
+          sudo chmod +x /etc/skel/.xsession
+
           sudo systemctl enable xrdp xrdp-sesman
           sudo systemctl start xrdp-sesman xrdp
 
@@ -107,7 +120,8 @@ jobs:
           </channel>
           EOF
 
-          echo "startxfce4" | sudo tee /home/$RDP_USER/.xsession
+          sudo cp /etc/skel/.xsession /home/$RDP_USER/.xsession
+          sudo chmod +x /home/$RDP_USER/.xsession
           sudo chown -R $RDP_USER:$RDP_USER /home/$RDP_USER
 
           echo "RDP_USER=$RDP_USER" >> $GITHUB_ENV
