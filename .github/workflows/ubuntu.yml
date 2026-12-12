@@ -84,7 +84,7 @@ jobs:
           sudo sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
           sudo sed -i 's/^KillDisconnected=.*/KillDisconnected=true/' /etc/xrdp/sesman.ini 2>/dev/null || true
 
-          # Launch XFCE components directly inside dbus-run-session with dynamic xfconfd lookup
+          # Launch XFCE components inside dbus-run-session after xfconfd is actively responding
           cat << 'EOF' | sudo tee /etc/xrdp/startwm.sh > /dev/null
           #!/bin/sh
           unset SESSION_MANAGER
@@ -104,7 +104,10 @@ jobs:
             XFCONFD=$(find /usr/lib -name xfconfd -type f -executable 2>/dev/null | head -n 1)
             if [ -n "$XFCONFD" ]; then
               "$XFCONFD" &
-              sleep 1
+              for i in $(seq 1 20); do
+                xfconf-query -l >/dev/null 2>&1 && break
+                sleep 0.25
+              done
             fi
             xfsettingsd --sm-client-disable &
             xfce4-panel --sm-client-disable &
@@ -115,26 +118,30 @@ jobs:
           sudo chmod +x /etc/xrdp/startwm.sh
 
           # Verify core desktop binaries are installed
-          for bin in xfwm4 xfce4-panel xfdesktop xfsettingsd dbus-run-session xterm; do
+          for bin in xfwm4 xfce4-panel xfdesktop xfsettingsd xfconf-query dbus-run-session xterm; do
             command -v "$bin" >/dev/null || { echo "Missing required binary: $bin"; exit 1; }
           done
 
           sudo systemctl enable xrdp xrdp-sesman
           sudo systemctl start xrdp-sesman xrdp
 
-      - name: Create RDP User with Secure Password
+      - name: Create RDP User with Secure Alphanumeric Password & Full Panel
         run: |
           RDP_USER="rdpuser"
-          RDP_PASSWORD=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9!@#$%^&*' | head -c 16)
+          # Alphanumeric-only password prevents shifted-symbol mismatches in xrdp Xorg login screens
+          RDP_PASSWORD=$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 16)
 
           sudo useradd -m -s /bin/bash "$RDP_USER"
           echo "$RDP_USER:$RDP_PASSWORD" | sudo chpasswd
           sudo usermod -aG sudo "$RDP_USER"
           echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/$RDP_USER
 
-          # Configure clean XFCE window manager and pre-populate default panel layout
-          sudo -H -u "$RDP_USER" mkdir -p /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml
-          cat << 'EOF' | sudo tee /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml > /dev/null
+          # Pre-seed XFCE window manager and full top panel layout (Applications Menu, Terminal, Window List, Clock)
+          USER_XFCONF="/home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml"
+          USER_PANEL_DIR="/home/$RDP_USER/.config/xfce4/panel"
+          sudo -H -u "$RDP_USER" mkdir -p "$USER_XFCONF" "$USER_PANEL_DIR/launcher-2"
+
+          cat << 'EOF' | sudo tee "$USER_XFCONF/xfwm4.xml" > /dev/null
           <?xml version="1.0" encoding="UTF-8"?>
           <channel name="xfwm4" version="1.0">
             <property name="general" type="empty">
@@ -143,10 +150,57 @@ jobs:
           </channel>
           EOF
 
-          DEFAULT_PANEL=$(find /etc/xdg -name xfce4-panel.xml 2>/dev/null | head -n 1)
-          if [ -n "$DEFAULT_PANEL" ]; then
-            sudo cp "$DEFAULT_PANEL" /home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml
-          fi
+          cat << 'EOF' | sudo tee "$USER_XFCONF/xfce4-panel.xml" > /dev/null
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-panel" version="1.0">
+            <property name="configver" type="int" value="2"/>
+            <property name="panels" type="array">
+              <value type="int" value="1"/>
+              <property name="dark-mode" type="bool" value="true"/>
+              <property name="panel-1" type="empty">
+                <property name="position" type="string" value="p=6;x=0;y=0"/>
+                <property name="length" type="uint" value="100"/>
+                <property name="position-locked" type="bool" value="true"/>
+                <property name="icon-size" type="uint" value="16"/>
+                <property name="size" type="uint" value="28"/>
+                <property name="plugin-ids" type="array">
+                  <value type="int" value="1"/>
+                  <value type="int" value="2"/>
+                  <value type="int" value="3"/>
+                  <value type="int" value="4"/>
+                  <value type="int" value="5"/>
+                </property>
+              </property>
+            </property>
+            <property name="plugins" type="empty">
+              <property name="plugin-1" type="string" value="applicationsmenu"/>
+              <property name="plugin-2" type="string" value="launcher">
+                <property name="items" type="array">
+                  <value type="string" value="terminal.desktop"/>
+                </property>
+              </property>
+              <property name="plugin-3" type="string" value="tasklist">
+                <property name="grouping" type="uint" value="1"/>
+              </property>
+              <property name="plugin-4" type="string" value="separator">
+                <property name="expand" type="bool" value="true"/>
+                <property name="style" type="uint" value="0"/>
+              </property>
+              <property name="plugin-5" type="string" value="clock"/>
+            </property>
+          </channel>
+          EOF
+
+          cat << 'EOF' | sudo tee "$USER_PANEL_DIR/launcher-2/terminal.desktop" > /dev/null
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=Terminal
+          Comment=Open Terminal
+          Exec=bash -c 'xfce4-terminal --disable-server || xterm'
+          Icon=utilities-terminal
+          Terminal=false
+          EOF
 
           sudo chown -R $RDP_USER:$RDP_USER /home/$RDP_USER
 
