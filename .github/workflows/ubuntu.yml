@@ -26,7 +26,7 @@ jobs:
           path: |
             /var/cache/apt/archives
             /tmp/browser-debs
-          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v10
+          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v11
           restore-keys: |
             ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-
 
@@ -84,11 +84,12 @@ jobs:
           sudo sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
           sudo sed -i 's/^KillDisconnected=.*/KillDisconnected=true/' /etc/xrdp/sesman.ini 2>/dev/null || true
 
-          # Launch session D-Bus, xfconfd, desktop, and auto-restarting panel inside startwm.sh
+          # Launch session D-Bus tied to X11, start xfconfd cleanly, and log session diagnostics
           cat << 'EOF' | sudo tee /etc/xrdp/startwm.sh > /dev/null
           #!/bin/sh
           unset SESSION_MANAGER
           unset DBUS_SESSION_BUS_ADDRESS
+          export XDG_CONFIG_HOME="$HOME/.config"
           export XDG_CONFIG_DIRS="/etc/xdg"
           export XDG_DATA_DIRS="/usr/local/share:/usr/share"
           export XDG_CURRENT_DESKTOP="XFCE"
@@ -100,29 +101,34 @@ jobs:
             chmod 700 "$XDG_RUNTIME_DIR"
           fi
 
-          eval "$(dbus-launch --sh-syntax)"
-          export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
+          SESSION_LOG="/tmp/xfce-session-$(id -u).log"
+          : > "$SESSION_LOG"
+
+          if command -v dbus-launch >/dev/null 2>&1; then
+            eval "$(dbus-launch --sh-syntax --exit-with-x11)" >> "$SESSION_LOG" 2>&1
+            export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
+          fi
 
           XFCONFD=$(find /usr/lib -name xfconfd -type f -executable 2>/dev/null | head -n 1)
           if [ -n "$XFCONFD" ]; then
-            "$XFCONFD" &
+            "$XFCONFD" >> "$SESSION_LOG" 2>&1 &
             for i in $(seq 1 20); do
               xfconf-query -l >/dev/null 2>&1 && break
               sleep 0.25
             done
           fi
 
-          xfsettingsd --sm-client-disable &
-          xfdesktop --sm-client-disable &
+          xfsettingsd --sm-client-disable >> "$SESSION_LOG" 2>&1 &
+          xfdesktop --sm-client-disable >> "$SESSION_LOG" 2>&1 &
 
           (
             while true; do
-              xfce4-panel --sm-client-disable
+              xfce4-panel --sm-client-disable >> "$SESSION_LOG" 2>&1
               sleep 1
             done
           ) &
 
-          exec xfwm4 --compositor=off
+          exec xfwm4 --compositor=off >> "$SESSION_LOG" 2>&1
           EOF
           sudo chmod +x /etc/xrdp/startwm.sh
 
