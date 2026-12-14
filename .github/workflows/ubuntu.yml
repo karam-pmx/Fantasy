@@ -102,16 +102,11 @@ jobs:
 
           exec dbus-run-session -- sh -c '
             XFCONFD=$(find /usr/lib -name xfconfd -type f -executable 2>/dev/null | head -n 1)
-            if [ -n "$XFCONFD" ]; then
-              "$XFCONFD" &
-              for i in $(seq 1 20); do
-                xfconf-query -l >/dev/null 2>&1 && break
-                sleep 0.25
-              done
-            fi
+            [ -n "$XFCONFD" ] && "$XFCONFD" &
+            sleep 1
             xfsettingsd --sm-client-disable &
-            xfce4-panel --sm-client-disable &
             xfdesktop --sm-client-disable &
+            xfce4-panel --sm-client-disable &
             exec xfwm4 --compositor=off
           '
           EOF
