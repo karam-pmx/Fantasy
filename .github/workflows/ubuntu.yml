@@ -26,7 +26,7 @@ jobs:
           path: |
             /var/cache/apt/archives
             /tmp/browser-debs
-          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v11
+          key: ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.browser || 'chrome' }}-v12
           restore-keys: |
             ubuntu-rdp-debs-${{ runner.os }}-${{ runner.arch }}-
 
@@ -34,10 +34,10 @@ jobs:
         run: |
           sudo apt-get update
 
-          # Install full core XFCE desktop components, xterm fallback, and xrdp
+          # Install full core XFCE desktop components, TigerVNC backend, xterm, and xrdp
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             xfce4 xfce4-terminal xterm xfce4-taskmanager \
-            xrdp xorgxrdp dbus-x11 x11-xserver-utils \
+            xrdp tigervnc-standalone-server dbus-x11 x11-xserver-utils \
             mousepad thunar-archive-plugin file-roller \
             curl wget git jq ca-certificates sudo
 
@@ -77,14 +77,19 @@ jobs:
           sudo systemctl stop xrdp xrdp-sesman || true
           sudo rm -rf /var/run/xrdp/* /tmp/.X11-unix/* /tmp/.X*-lock 2>/dev/null || true
 
-          # Optimize xrdp performance, security, and disconnected session handling
+          # Force Xvnc as default session backend and optimize xrdp performance
           sudo sed -i 's/^max_bpp=.*/max_bpp=24/' /etc/xrdp/xrdp.ini
           sudo sed -i 's/^use_compression=.*/use_compression=yes/' /etc/xrdp/xrdp.ini
           sudo sed -i 's/^security_layer=.*/security_layer=negotiate/' /etc/xrdp/xrdp.ini
           sudo sed -i 's/^crypt_level=.*/crypt_level=high/' /etc/xrdp/xrdp.ini
+          if grep -q '^autorun=' /etc/xrdp/xrdp.ini; then
+            sudo sed -i 's/^autorun=.*/autorun=Xvnc/' /etc/xrdp/xrdp.ini
+          else
+            sudo sed -i '/^\[Globals\]/a autorun=Xvnc' /etc/xrdp/xrdp.ini
+          fi
           sudo sed -i 's/^KillDisconnected=.*/KillDisconnected=true/' /etc/xrdp/sesman.ini 2>/dev/null || true
 
-          # Launch session D-Bus tied to X11, start xfconfd cleanly, and log session diagnostics
+          # Launch session D-Bus tied to X11, start xfconfd cleanly, and run XFCE desktop
           cat << 'EOF' | sudo tee /etc/xrdp/startwm.sh > /dev/null
           #!/bin/sh
           unset SESSION_MANAGER
@@ -133,14 +138,14 @@ jobs:
           sudo chmod +x /etc/xrdp/startwm.sh
 
           # Verify core desktop binaries are installed
-          for bin in xfwm4 xfce4-panel xfdesktop xfsettingsd xfconf-query dbus-launch xterm; do
+          for bin in xfwm4 xfce4-panel xfdesktop xfsettingsd xfconf-query dbus-launch xterm Xtigervnc; do
             command -v "$bin" >/dev/null || { echo "Missing required binary: $bin"; exit 1; }
           done
 
           sudo systemctl enable xrdp xrdp-sesman
           sudo systemctl start xrdp-sesman xrdp
 
-      - name: Create RDP User with Secure Alphanumeric Password & Full Panel
+      - name: Create RDP User with Secure Alphanumeric Password & Clean XFCE Config
         run: |
           RDP_USER="rdpuser"
           # Alphanumeric-only password prevents shifted-symbol mismatches in xrdp login screens
@@ -151,7 +156,7 @@ jobs:
           sudo usermod -aG sudo "$RDP_USER"
           echo "$RDP_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/$RDP_USER
 
-          # Pre-seed XFCE window manager and full top panel layout with xterm launcher
+          # Pre-seed XFCE window manager, full top panel layout, and clean keyboard shortcuts (no Print popup)
           USER_XFCONF="/home/$RDP_USER/.config/xfce4/xfconf/xfce-perchannel-xml"
           USER_PANEL_DIR="/home/$RDP_USER/.config/xfce4/panel"
           sudo -H -u "$RDP_USER" mkdir -p "$USER_XFCONF" "$USER_PANEL_DIR/launcher-2"
@@ -161,6 +166,17 @@ jobs:
           <channel name="xfwm4" version="1.0">
             <property name="general" type="empty">
               <property name="use_compositing" type="bool" value="false"/>
+            </property>
+          </channel>
+          EOF
+
+          cat << 'EOF' | sudo tee "$USER_XFCONF/xfce4-keyboard-shortcuts.xml" > /dev/null
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-keyboard-shortcuts" version="1.0">
+            <property name="commands" type="empty">
+              <property name="custom" type="empty">
+                <property name="override" type="bool" value="true"/>
+              </property>
             </property>
           </channel>
           EOF
